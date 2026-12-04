@@ -14,6 +14,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.core.oidc.user.OidcUser;
 import org.springframework.util.MultiValueMap;
+import org.springframework.web.util.UriComponentsBuilder;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
@@ -42,9 +43,16 @@ public class DriveController {
     }
 
     @GetMapping("/connect")
-    public ResponseEntity<Void> connect() {
+    public ResponseEntity<Void> connect(
+            @RequestParam(value = "frontend_origin", required = false) String frontendOrigin) {
+        String authorizationPath = UriComponentsBuilder
+                .fromPath("/oauth2/authorization/google-drive")
+                .queryParamIfPresent("frontend_origin", Optional.ofNullable(frontendOrigin))
+                .build()
+                .encode()
+                .toUriString();
         return ResponseEntity.status(HttpStatus.FOUND)
-                .header(HttpHeaders.LOCATION, URI.create("/oauth2/authorization/google-drive").toString())
+                .header(HttpHeaders.LOCATION, URI.create(authorizationPath).toString())
                 .build();
     }
 

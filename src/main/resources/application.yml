@@ -71,6 +71,7 @@ spring:
             issuer-uri: ${GOOGLE_ISSUER_URI:https://accounts.google.com}
 app:
   frontend-origin: ${APP_FRONTEND_ORIGIN}
+  native-redirect-uri: ${APP_NATIVE_REDIRECT_URI:com.academicdrive.app://auth/callback}
   csrf-cookie-domain: ${CSRF_COOKIE_DOMAIN:}
   google:
     api-base-url: ${GOOGLE_API_BASE_URL:https://www.googleapis.com}

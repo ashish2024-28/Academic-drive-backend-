@@ -4,6 +4,7 @@ package dev.academicdrive.backend.config;
 import dev.academicdrive.backend.auth.GoogleProfileOidcUserService;
 import dev.academicdrive.backend.drive.GoogleDriveConnectionService;
 import dev.academicdrive.backend.security.EncryptedAuthorizedClientService;
+import dev.academicdrive.backend.security.NativeOAuthCodeService;
 import dev.academicdrive.backend.security.SpaCsrfTokenRequestHandler;
 
 import java.util.Arrays;
@@ -27,6 +28,8 @@ import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.OAuth2AuthorizationException;
 import org.springframework.security.oauth2.core.oidc.user.OidcUser;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
@@ -35,6 +38,7 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.UriComponentsBuilder;
 
 @Configuration
 public class SecurityConfig {
@@ -52,6 +56,8 @@ public class SecurityConfig {
             GoogleProfileOidcUserService oidcUserService,
             EncryptedAuthorizedClientService authorizedClientService,
             GoogleDriveConnectionService driveConnectionService,
+            NativeOAuthCodeService nativeOAuthCodeService,
+            SecurityContextRepository securityContextRepository,
             @Value("${app.frontend-origin}") String frontendOrigins,
             @Value("${app.csrf-cookie-domain:}") String csrfCookieDomain,
             @Value("${server.servlet.session.cookie.secure:true}") boolean secureCookie,
@@ -60,7 +66,7 @@ public class SecurityConfig {
 
         List<String> allowedFrontendOrigins = parseFrontendOrigins(frontendOrigins);
 
-        // First frontend origin is used for OAuth redirects.
+        // The first frontend origin remains the safe fallback for older clients.
         String frontendOrigin = allowedFrontendOrigins.get(0);
 
         CookieCsrfTokenRepository csrfTokenRepository =
@@ -79,6 +85,8 @@ public class SecurityConfig {
 
         http
                 .cors(Customizer.withDefaults())
+                .securityContext(securityContext ->
+                        securityContext.securityContextRepository(securityContextRepository))
 
                 .csrf(csrf -> csrf
                         .csrfTokenRepository(csrfTokenRepository)
@@ -88,6 +96,7 @@ public class SecurityConfig {
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers(HttpMethod.GET, "/api/auth/csrf").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/auth/me").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/auth/native/exchange").permitAll()
                         .requestMatchers("/oauth2/**", "/login/**", "/error").permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll()
@@ -109,34 +118,73 @@ public class SecurityConfig {
                                 userInfo.oidcUserService(oidcUserService)
                         )
                         .successHandler((request, response, authentication) -> {
+                            String registrationId = authentication instanceof OAuth2AuthenticationToken oauthToken
+                                    ? oauthToken.getAuthorizedClientRegistrationId()
+                                    : "google";
+                            GoogleAuthorizationRequestResolver.NativeOAuthRequest nativeRequest =
+                                    authorizationRequestResolver.consumeNativeOAuthRequest(
+                                            request, registrationId);
+                            String redirectOrigin = authorizationRequestResolver.consumeFrontendOrigin(
+                                    request, registrationId, frontendOrigin);
                             if (authentication instanceof OAuth2AuthenticationToken oauthToken
                                     && EncryptedAuthorizedClientService.GOOGLE_DRIVE_REGISTRATION_ID
                                     .equals(oauthToken.getAuthorizedClientRegistrationId())) {
 
                                 try {
                                     if (!(oauthToken.getPrincipal() instanceof OidcUser oidcUser)) {
-                                        response.sendRedirect(frontendOrigin + "?drive=setup_failed");
+                                        redirectOAuthResult(
+                                                response, nativeRequest, redirectOrigin, "drive=setup_failed");
                                         return;
                                     }
 
                                     driveConnectionService.getStatus(oauthToken, oidcUser);
 
-                                    response.sendRedirect(frontendOrigin + "?drive=connected");
+                                    if (nativeRequest == null) {
+                                        response.sendRedirect(redirectOrigin + "?drive=connected");
+                                    } else {
+                                        String code = nativeOAuthCodeService.issueCode(
+                                                nativeRequest, oidcUser, registrationId);
+                                        redirectOAuthResult(
+                                                response, nativeRequest, redirectOrigin, "drive=connected", code);
+                                    }
 
                                 } catch (OAuth2AuthorizationException
                                          | RestClientResponseException
                                          | ResponseStatusException exception) {
 
-                                    response.sendRedirect(frontendOrigin + "?drive=setup_failed");
+                                    redirectOAuthResult(
+                                            response, nativeRequest, redirectOrigin, "drive=setup_failed");
                                 }
 
                                 return;
                             }
 
-                            response.sendRedirect(frontendOrigin + "?auth=success");
+                            if (nativeRequest == null) {
+                                response.sendRedirect(redirectOrigin + "?auth=success");
+                            } else if (authentication instanceof OAuth2AuthenticationToken oauthToken
+                                    && oauthToken.getPrincipal() instanceof OidcUser oidcUser) {
+                                String code = nativeOAuthCodeService.issueCode(
+                                        nativeRequest, oidcUser, registrationId);
+                                redirectOAuthResult(
+                                        response, nativeRequest, redirectOrigin, "auth=success", code);
+                            } else {
+                                redirectOAuthResult(
+                                        response, nativeRequest, redirectOrigin, "auth=failed");
+                            }
                         })
                         .failureHandler((request, response, exception) -> {
-                            response.sendRedirect(frontendOrigin + "?auth=failed");
+                            String registrationId = request.getRequestURI().endsWith("/google-drive")
+                                    ? EncryptedAuthorizedClientService.GOOGLE_DRIVE_REGISTRATION_ID
+                                    : "google";
+                            GoogleAuthorizationRequestResolver.NativeOAuthRequest nativeRequest =
+                                    authorizationRequestResolver.consumeNativeOAuthRequest(
+                                            request, registrationId);
+                            String redirectOrigin = authorizationRequestResolver.consumeFrontendOrigin(
+                                    request, registrationId, frontendOrigin);
+                            String result = "google-drive".equals(registrationId)
+                                    ? "drive=setup_failed"
+                                    : "auth=failed";
+                            redirectOAuthResult(response, nativeRequest, redirectOrigin, result);
                         })
                 )
 
@@ -150,6 +198,46 @@ public class SecurityConfig {
                 );
 
         return http.build();
+    }
+
+    @Bean
+    SecurityContextRepository securityContextRepository() {
+        return new HttpSessionSecurityContextRepository();
+    }
+
+    private static void redirectOAuthResult(
+            jakarta.servlet.http.HttpServletResponse response,
+            GoogleAuthorizationRequestResolver.NativeOAuthRequest nativeRequest,
+            String frontendOrigin,
+            String result) throws java.io.IOException {
+        redirectOAuthResult(response, nativeRequest, frontendOrigin, result, null);
+    }
+
+    private static void redirectOAuthResult(
+            jakarta.servlet.http.HttpServletResponse response,
+            GoogleAuthorizationRequestResolver.NativeOAuthRequest nativeRequest,
+            String frontendOrigin,
+            String result,
+            String code) throws java.io.IOException {
+        if (nativeRequest == null) {
+            response.sendRedirect(frontendOrigin + "?" + result);
+            return;
+        }
+
+        UriComponentsBuilder redirect = UriComponentsBuilder
+                .fromUriString(nativeRequest.redirectUri())
+                .queryParam("state", nativeRequest.state());
+        if (code != null) {
+            redirect.queryParam(
+                    result.substring(0, result.indexOf('=')),
+                    result.substring(result.indexOf('=') + 1));
+            redirect.queryParam("code", code);
+        } else {
+            redirect.queryParam(
+                    "error",
+                    result.startsWith("drive=") ? "drive_failed" : "auth_failed");
+        }
+        response.sendRedirect(redirect.build().encode().toUriString());
     }
 
     @Bean

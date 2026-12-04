@@ -16,7 +16,10 @@ class GoogleAuthorizationRequestResolverTest {
     private final ClientRegistrationRepository registrations =
             Mockito.mock(ClientRegistrationRepository.class);
     private final GoogleAuthorizationRequestResolver resolver =
-            new GoogleAuthorizationRequestResolver(registrations);
+            new GoogleAuthorizationRequestResolver(
+                    registrations,
+                    "https://academic-drive.example,https://localhost",
+                    "com.academicdrive.app://auth/callback");
 
     @Test
     void requestsOfflineAccessOnlyForTheSeparateDriveConnectionFlow() {
@@ -33,7 +36,66 @@ class GoogleAuthorizationRequestResolverTest {
         assertEquals("consent", driveRequest.getAdditionalParameters().get("prompt"));
     }
 
-    private static HttpServletRequest request(String path) {
+    @Test
+    void returnsOAuthToTheValidatedOriginThatStartedTheFlow() {
+        when(registrations.findByRegistrationId("google")).thenReturn(registration("google"));
+        MockHttpServletRequest request = request("/oauth2/authorization/google");
+        request.addParameter("frontend_origin", "https://localhost");
+
+        resolver.resolve(request);
+
+        assertEquals(
+                "https://localhost",
+                resolver.consumeFrontendOrigin(request, "google", "https://academic-drive.example"));
+        assertEquals(
+                "https://academic-drive.example",
+                resolver.consumeFrontendOrigin(request, "google", "https://academic-drive.example"));
+    }
+
+    @Test
+    void rejectsUnlistedOAuthReturnOrigins() {
+        when(registrations.findByRegistrationId("google")).thenReturn(registration("google"));
+        MockHttpServletRequest request = request("/oauth2/authorization/google");
+        request.addParameter("frontend_origin", "https://attacker.example");
+
+        resolver.resolve(request);
+
+        assertEquals(
+                "https://academic-drive.example",
+                resolver.consumeFrontendOrigin(request, "google", "https://academic-drive.example"));
+    }
+
+    @Test
+    void storesNativePkceCallbackUntilOAuthCompletes() {
+        when(registrations.findByRegistrationId("google")).thenReturn(registration("google"));
+        MockHttpServletRequest request = request("/oauth2/authorization/google");
+        request.addParameter("native_redirect", "com.academicdrive.app://auth/callback");
+        request.addParameter("code_challenge", "a".repeat(43));
+        request.addParameter("state", "b".repeat(43));
+
+        resolver.resolve(request);
+
+        assertEquals(
+                new GoogleAuthorizationRequestResolver.NativeOAuthRequest(
+                        "com.academicdrive.app://auth/callback", "a".repeat(43), "b".repeat(43)),
+                resolver.consumeNativeOAuthRequest(request, "google"));
+        assertEquals(null, resolver.consumeNativeOAuthRequest(request, "google"));
+    }
+
+    @Test
+    void rejectsUnconfiguredNativeCallbackAndMalformedPkceValues() {
+        when(registrations.findByRegistrationId("google")).thenReturn(registration("google"));
+        MockHttpServletRequest request = request("/oauth2/authorization/google");
+        request.addParameter("native_redirect", "https://attacker.example/callback");
+        request.addParameter("code_challenge", "invalid");
+        request.addParameter("state", "also-invalid");
+
+        resolver.resolve(request);
+
+        assertEquals(null, resolver.consumeNativeOAuthRequest(request, "google"));
+    }
+
+    private static MockHttpServletRequest request(String path) {
         MockHttpServletRequest request = new MockHttpServletRequest("GET", path);
         request.setServletPath(path);
         return request;
