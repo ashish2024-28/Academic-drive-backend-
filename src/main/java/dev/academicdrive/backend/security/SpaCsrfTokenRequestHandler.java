@@ -4,14 +4,11 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.util.function.Supplier;
 import org.springframework.security.web.csrf.CsrfToken;
-import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.security.web.csrf.CsrfTokenRequestHandler;
 import org.springframework.security.web.csrf.XorCsrfTokenRequestAttributeHandler;
 import org.springframework.util.StringUtils;
 
 public class SpaCsrfTokenRequestHandler implements CsrfTokenRequestHandler {
-    private final CsrfTokenRequestAttributeHandler plainRequestHandler =
-            new CsrfTokenRequestAttributeHandler();
     private final XorCsrfTokenRequestAttributeHandler xorRequestHandler =
             new XorCsrfTokenRequestAttributeHandler();
 
@@ -27,7 +24,12 @@ public class SpaCsrfTokenRequestHandler implements CsrfTokenRequestHandler {
     @Override
     public String resolveCsrfTokenValue(HttpServletRequest request, CsrfToken csrfToken) {
         String headerValue = request.getHeader(csrfToken.getHeaderName());
-        return (StringUtils.hasText(headerValue) ? plainRequestHandler : xorRequestHandler)
-                .resolveCsrfTokenValue(request, csrfToken);
+        if (!StringUtils.hasText(headerValue)) {
+            return xorRequestHandler.resolveCsrfTokenValue(request, csrfToken);
+        }
+        if (headerValue.equals(csrfToken.getToken())) {
+            return headerValue;
+        }
+        return xorRequestHandler.resolveCsrfTokenValue(request, csrfToken);
     }
 }
